@@ -1,6 +1,7 @@
 package v2
 
 import (
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -48,6 +49,15 @@ var (
 // ACL validation errors.
 var (
 	ErrACLAutogroupSelfInvalidSource = errors.New("autogroup:self destination requires sources to be users, groups, or autogroup:member only")
+)
+
+// Grant validation errors.
+var (
+	ErrGrantEmptySrc     = errors.New("grant must have at least one source")
+	ErrGrantEmptyDst     = errors.New("grant must have at least one destination")
+	ErrGrantNoAppOrIP    = errors.New("grant must have at least one of 'app' or 'ip'")
+	ErrGrantEmptyCapName = errors.New("grant app capability name must not be empty")
+	ErrGrantInvalidIP    = errors.New("invalid grant ip entry")
 )
 
 // Policy validation errors.
@@ -1638,6 +1648,7 @@ type Policy struct {
 	ACLs          []ACL              `json:"acls,omitempty"`
 	AutoApprovers AutoApproverPolicy `json:"autoApprovers"`
 	SSHs          []SSH              `json:"ssh,omitempty"`
+	Grants        []Grant            `json:"grants,omitempty"`
 }
 
 // MarshalJSON is deliberately not implemented for Policy.
@@ -2021,6 +2032,84 @@ func (p *Policy) validate() error {
 		}
 	}
 
+	for i, grant := range p.Grants {
+		if len(grant.Src) == 0 {
+			errs = append(errs, fmt.Errorf("grant[%d]: %w", i, ErrGrantEmptySrc))
+		}
+
+		if len(grant.Dst) == 0 {
+			errs = append(errs, fmt.Errorf("grant[%d]: %w", i, ErrGrantEmptyDst))
+		}
+
+		if len(grant.App) == 0 && len(grant.IP) == 0 {
+			errs = append(errs, fmt.Errorf("grant[%d]: %w", i, ErrGrantNoAppOrIP))
+		}
+
+		for capName := range grant.App {
+			if capName == "" {
+				errs = append(errs, fmt.Errorf("grant[%d]: %w", i, ErrGrantEmptyCapName))
+			}
+		}
+
+		for _, src := range grant.Src {
+			switch src := src.(type) {
+			case *Host:
+				if !p.Hosts.exist(*src) {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w: %q", i, ErrHostNotDefined, *src))
+				}
+			case *AutoGroup:
+				if err := validateAutogroupSupported(src); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+					continue
+				}
+				if err := validateAutogroupForSrc(src); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+					continue
+				}
+			case *Group:
+				if err := p.Groups.Contains(src); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+				}
+			case *Tag:
+				if err := p.TagOwners.Contains(src); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+				}
+			}
+		}
+
+		for _, dst := range grant.Dst {
+			switch dst := dst.(type) {
+			case *Host:
+				if !p.Hosts.exist(*dst) {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w: %q", i, ErrHostNotDefined, *dst))
+				}
+			case *AutoGroup:
+				if err := validateAutogroupSupported(dst); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+					continue
+				}
+				if err := validateAutogroupForDst(dst); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+					continue
+				}
+			case *Group:
+				if err := p.Groups.Contains(dst); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+				}
+			case *Tag:
+				if err := p.TagOwners.Contains(dst); err != nil {
+					errs = append(errs, fmt.Errorf("grant[%d]: %w", i, err))
+				}
+			}
+		}
+
+		for _, ipEntry := range grant.IP {
+			if _, _, err := parseGrantIPEntry(ipEntry); err != nil {
+				errs = append(errs, fmt.Errorf("grant[%d]: %w: %q: %w", i, ErrGrantInvalidIP, ipEntry, err))
+			}
+		}
+	}
+
 	for _, tagOwners := range p.TagOwners {
 		for _, tagOwner := range tagOwners {
 			switch tagOwner := tagOwner.(type) {
@@ -2280,6 +2369,45 @@ func (u SSHUser) MarshalJSON() ([]byte, error) {
 	return json.Marshal(string(u))
 }
 
+// Grant represents a capability grant in a Tailscale policy.
+// Grants allow producing/assigning application-level capabilities (e.g. peer relays,
+// ingress, file sharing) between nodes, distinct from network-level ACL rules.
+type Grant struct {
+	Src Aliases  `json:"src"`
+	Dst Aliases  `json:"dst"`
+	IP  []string `json:"ip,omitempty"`
+	App GrantApp `json:"app,omitempty"`
+}
+
+// GrantApp is a map of capability names -> optional JSON values.
+// The key is a tailcfg.PeerCapability (e.g. "tailscale.com/cap/relay")
+// and the value is a list of opaque JSON values passed through to clients.
+type GrantApp map[tailcfg.PeerCapability][]tailcfg.RawMessage
+
+// UnmarshalJSON implements custom JSON unmarshaling for GrantApp.
+// (Needed because tailcfg.RawMessage is a string type, not []byte)
+func (ga *GrantApp) UnmarshalJSON(b []byte) error {
+	var raw map[string][]stdjson.RawMessage
+
+	err := stdjson.Unmarshal(b, &raw)
+	if err != nil {
+		return err
+	}
+
+	*ga = make(GrantApp, len(raw))
+
+	for capName, values := range raw {
+		cap := tailcfg.PeerCapability(capName)
+		msgs := make([]tailcfg.RawMessage, len(values))
+		for i, v := range values {
+			msgs[i] = tailcfg.RawMessage(v)
+		}
+		(*ga)[cap] = msgs
+	}
+
+	return nil
+}
+
 // unmarshalPolicy takes a byte slice and unmarshals it into a Policy struct.
 // In addition to unmarshalling, it will also validate the policy.
 // This is the only entrypoint of reading a policy from a file or other source.
@@ -2369,6 +2497,21 @@ func (p *Policy) usesAutogroupSelf() bool {
 
 		for _, dest := range ssh.Destinations {
 			if ag, ok := dest.(*AutoGroup); ok && ag.Is(AutoGroupSelf) {
+				return true
+			}
+		}
+	}
+
+	// Check grant rules
+	for _, grant := range p.Grants {
+		for _, src := range grant.Src {
+			if ag, ok := src.(*AutoGroup); ok && ag.Is(AutoGroupSelf) {
+				return true
+			}
+		}
+
+		for _, dst := range grant.Dst {
+			if ag, ok := dst.(*AutoGroup); ok && ag.Is(AutoGroupSelf) {
 				return true
 			}
 		}

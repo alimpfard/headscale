@@ -105,6 +105,14 @@ func (pol *Policy) compileFilterRules(
 		})
 	}
 
+	// Include grant rules before merging
+	grantRules, err := pol.compileGrantRules(users, nodes)
+	if err != nil {
+		log.Trace().Caller().Err(err).Msg("compiling grant rules")
+	}
+
+	rules = append(rules, grantRules...)
+
 	return mergeFilterRules(rules), nil
 }
 
@@ -137,6 +145,14 @@ func (pol *Policy) compileFilterRulesForNode(
 			}
 		}
 	}
+
+	// Include grant rules before merging
+	grantRules, err := pol.compileGrantRules(users, nodes)
+	if err != nil {
+		log.Trace().Caller().Err(err).Msg("compiling grant rules for node")
+	}
+
+	rules = append(rules, grantRules...)
 
 	return mergeFilterRules(rules), nil
 }
@@ -508,6 +524,148 @@ func (pol *Policy) compileSSHPolicy(
 	}, nil
 }
 
+// Parse a grant "ip" entry in the format "proto:port".
+// e.g. "tcp:80", "udp:53", "tcp:80-443"
+func parseGrantIPEntry(entry string) (Protocol, []tailcfg.PortRange, error) {
+	idx := strings.Index(entry, ":")
+	if idx == -1 || idx == 0 || idx == len(entry)-1 {
+		return "", nil, fmt.Errorf("grant ip entry must be in 'proto:port' format, got %q", entry)
+	}
+
+	protoStr := entry[:idx]
+	portStr := entry[idx+1:]
+
+	proto := Protocol(strings.ToLower(protoStr))
+	if err := proto.validate(); err != nil {
+		return "", nil, fmt.Errorf("invalid protocol in grant ip entry: %w", err)
+	}
+
+	ports, err := parsePortRange(portStr)
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid port in grant ip entry: %w", err)
+	}
+
+	return proto, ports, nil
+}
+
+// Compile grant rules in the policy into filter rules.
+// Grants produce FilterRules with CapGrant fields (for app capabilities) or
+// DstPorts fields (for ip entries), which are mutually exclusive per rule.
+func (pol *Policy) compileGrantRules(
+	users types.Users,
+	nodes views.Slice[types.NodeView],
+) ([]tailcfg.FilterRule, error) {
+	if pol == nil || len(pol.Grants) == 0 {
+		return nil, nil
+	}
+
+	var rules []tailcfg.FilterRule
+
+	for _, grant := range pol.Grants {
+		srcIPs, err := grant.Src.Resolve(pol, users, nodes)
+		if err != nil {
+			log.Trace().Caller().Err(err).Msg("resolving grant source ips")
+		}
+
+		if srcIPs == nil || len(srcIPs.Prefixes()) == 0 {
+			continue
+		}
+
+		srcIPStrings := ipSetToPrefixStringList(srcIPs)
+
+		var dstBuilder netipx.IPSetBuilder
+
+		for _, dst := range grant.Dst {
+			dstSet, err := dst.Resolve(pol, users, nodes)
+			if err != nil {
+				log.Trace().Caller().Err(err).Msg("resolving grant destination ips")
+			}
+
+			if dstSet != nil {
+				dstBuilder.AddSet(dstSet)
+			}
+		}
+
+		dstIPs, err := dstBuilder.IPSet()
+		if err != nil {
+			log.Trace().Caller().Err(err).Msg("building grant destination ip set")
+			continue
+		}
+
+		if dstIPs == nil || len(dstIPs.Prefixes()) == 0 {
+			continue
+		}
+
+		dstPrefixes := dstIPs.Prefixes()
+		dstIPStrings := ipSetToPrefixStringList(dstIPs)
+
+		if len(grant.App) > 0 {
+			capMap := tailcfg.PeerCapMap(grant.App)
+
+			rules = append(rules, tailcfg.FilterRule{
+				SrcIPs: srcIPStrings,
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   dstPrefixes,
+						CapMap: capMap,
+					},
+				},
+			})
+
+			// Relay reverse: if the grant contains the relay capability,
+			// also produce a reverse rule so relay targets can discover relay servers.
+			// The client's magicsock checks PeerCapabilityRelayTarget from the
+			// peer->self direction to find available relay servers.
+			if _, hasRelay := grant.App[tailcfg.PeerCapabilityRelay]; hasRelay {
+				rules = append(rules, tailcfg.FilterRule{
+					SrcIPs: dstIPStrings,
+					CapGrant: []tailcfg.CapGrant{
+						{
+							Dsts: srcIPs.Prefixes(),
+							CapMap: tailcfg.PeerCapMap{
+								tailcfg.PeerCapabilityRelayTarget: nil,
+							},
+						},
+					},
+				})
+			}
+		}
+
+		// Handle IP entries (produces DstPorts rules)
+		if len(grant.IP) > 0 {
+			for _, ipEntry := range grant.IP {
+				proto, ports, err := parseGrantIPEntry(ipEntry)
+				if err != nil {
+					log.Trace().Caller().Err(err).Msg("parsing grant ip entry")
+					continue
+				}
+
+				protocols := proto.parseProtocol()
+
+				var destPorts []tailcfg.NetPortRange
+				for _, pref := range dstPrefixes {
+					for _, port := range ports {
+						destPorts = append(destPorts, tailcfg.NetPortRange{
+							IP:    pref.String(),
+							Ports: port,
+						})
+					}
+				}
+
+				if len(destPorts) > 0 {
+					rules = append(rules, tailcfg.FilterRule{
+						SrcIPs:   srcIPStrings,
+						DstPorts: destPorts,
+						IPProto:  protocols,
+					})
+				}
+			}
+		}
+	}
+
+	return rules, nil
+}
+
 func ipSetToPrefixStringList(ips *netipx.IPSet) []string {
 	var out []string
 
@@ -536,6 +694,8 @@ func filterRuleKey(rule tailcfg.FilterRule) string {
 
 // mergeFilterRules merges rules with identical SrcIPs and IPProto by combining
 // their DstPorts. DstPorts are NOT deduplicated to match Tailscale behavior.
+// CapGrant rules are kept separate and not merged, as they have different
+// semantics from DstPorts rules (the two are mutually exclusive per rule).
 func mergeFilterRules(rules []tailcfg.FilterRule) []tailcfg.FilterRule {
 	if len(rules) <= 1 {
 		return rules
@@ -545,6 +705,11 @@ func mergeFilterRules(rules []tailcfg.FilterRule) []tailcfg.FilterRule {
 	result := make([]tailcfg.FilterRule, 0, len(rules))
 
 	for _, rule := range rules {
+		if len(rule.CapGrant) > 0 {
+			result = append(result, rule)
+			continue
+		}
+
 		key := filterRuleKey(rule)
 
 		if idx, exists := keyToIdx[key]; exists {

@@ -817,3 +817,135 @@ func TestReduceFilterRules(t *testing.T) {
 		}
 	}
 }
+
+func TestReduceFilterRulesCapGrant(t *testing.T) {
+	node := types.Node{
+		IPv4: ap("100.64.0.1"),
+	}
+
+	t.Run("capgrant-relevant-to-node-is-kept", func(t *testing.T) {
+		rules := []tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"100.64.0.2/32"},
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+						CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+					},
+				},
+			},
+		}
+
+		got := policyutil.ReduceFilterRules(node.View(), rules)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].CapGrant, 1)
+		require.Empty(t, got[0].DstPorts)
+	})
+
+	t.Run("capgrant-not-relevant-to-node-is-dropped", func(t *testing.T) {
+		rules := []tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"100.64.0.2/32"},
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.99/32")},
+						CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+					},
+				},
+			},
+		}
+
+		got := policyutil.ReduceFilterRules(node.View(), rules)
+		require.Empty(t, got)
+	})
+
+	t.Run("mixed-capgrant-and-dstports-rules", func(t *testing.T) {
+		rules := []tailcfg.FilterRule{
+			{
+				SrcIPs:   []string{"100.64.0.2/32"},
+				DstPorts: []tailcfg.NetPortRange{{IP: "100.64.0.1/32", Ports: tailcfg.PortRange{First: 80, Last: 80}}},
+			},
+			{
+				SrcIPs: []string{"100.64.0.2/32"},
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+						CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+					},
+				},
+			},
+			{
+				SrcIPs:   []string{"100.64.0.2/32"},
+				DstPorts: []tailcfg.NetPortRange{{IP: "100.64.0.99/32", Ports: tailcfg.PortRange{First: 80, Last: 80}}},
+			},
+		}
+
+		got := policyutil.ReduceFilterRules(node.View(), rules)
+		require.Len(t, got, 2) // Only the two relevant rules
+	})
+
+	t.Run("capgrant-kept-when-node-matches-srcips", func(t *testing.T) {
+		// This is the relay client use case: node is a source (grantee)
+		// that needs to discover relay servers via CapGrant rules.
+		rules := []tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"100.64.0.1/32"},
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.99/32")}, // relay server
+						CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+					},
+				},
+			},
+		}
+
+		got := policyutil.ReduceFilterRules(node.View(), rules)
+		require.Len(t, got, 1, "CapGrant rule should be kept when node matches SrcIPs")
+		require.Len(t, got[0].CapGrant, 1)
+		_, hasRelay := got[0].CapGrant[0].CapMap[tailcfg.PeerCapabilityRelay]
+		require.True(t, hasRelay)
+	})
+
+	t.Run("capgrant-kept-when-node-matches-srcips-wildcard", func(t *testing.T) {
+		// Wildcard src: all nodes can use the relay
+		rules := []tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"},
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.99/32")},
+						CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+					},
+				},
+			},
+		}
+
+		got := policyutil.ReduceFilterRules(node.View(), rules)
+		require.Len(t, got, 1, "CapGrant rule should be kept when node is within SrcIPs CIDR")
+	})
+
+	t.Run("capgrant-partially-relevant", func(t *testing.T) {
+		rules := []tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"100.64.0.2/32"},
+				CapGrant: []tailcfg.CapGrant{
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+						CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+					},
+					{
+						Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.99/32")},
+						CapMap: tailcfg.PeerCapMap{"tailscale.com/cap/ingress": nil},
+					},
+				},
+			},
+		}
+
+		got := policyutil.ReduceFilterRules(node.View(), rules)
+		require.Len(t, got, 1)
+		// Only the relevant CapGrant should remain
+		require.Len(t, got[0].CapGrant, 1)
+		_, hasRelay := got[0].CapGrant[0].CapMap[tailcfg.PeerCapabilityRelay]
+		require.True(t, hasRelay)
+	})
+}

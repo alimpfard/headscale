@@ -50,6 +50,15 @@ func MatchFromFilterRule(rule tailcfg.FilterRule) Match {
 		dests = append(dests, dest.IP)
 	}
 
+	// Also extract destinations from CapGrant rules.
+	// CapGrant rules use dsts prefixes instead of DstPorts, but nodes
+	// connected by capability grants still need to be visible as peers.
+	for _, cg := range rule.CapGrant {
+		for _, prefix := range cg.Dsts {
+			dests = append(dests, prefix.String())
+		}
+	}
+
 	return MatchFromStrings(rule.SrcIPs, dests)
 }
 

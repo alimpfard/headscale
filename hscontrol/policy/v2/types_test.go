@@ -2024,6 +2024,264 @@ func ap(addr string) *netip.Addr  { return new(netip.MustParseAddr(addr)) }
 func pp(pref string) *Prefix      { return new(Prefix(mp(pref))) }
 func p(pref string) Prefix        { return Prefix(mp(pref)) }
 
+func TestGrantParsing(t *testing.T) {
+	tests := []struct {
+		name    string
+		json    string
+		wantErr bool
+		errMsg  string
+	}{
+		{
+			name: "valid-relay-grant",
+			json: `{
+				"tagOwners": {
+					"tag:relays": ["admin@"],
+					"tag:vpc": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:vpc"],
+						"dst": ["tag:relays"],
+						"app": {
+							"tailscale.com/cap/relay": [{"region": "us-east"}]
+						}
+					}
+				]
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "valid-grant-with-ip",
+			json: `{
+				"tagOwners": {
+					"tag:servers": ["admin@"],
+					"tag:clients": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:clients"],
+						"dst": ["tag:servers"],
+						"ip": ["tcp:80", "tcp:443"]
+					}
+				]
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "valid-grant-with-both-app-and-ip",
+			json: `{
+				"tagOwners": {
+					"tag:servers": ["admin@"],
+					"tag:clients": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:clients"],
+						"dst": ["tag:servers"],
+						"app": {
+							"tailscale.com/cap/relay": []
+						},
+						"ip": ["tcp:443"]
+					}
+				]
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "grant-empty-src",
+			json: `{
+				"tagOwners": {
+					"tag:relays": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": [],
+						"dst": ["tag:relays"],
+						"app": {"tailscale.com/cap/relay": []}
+					}
+				]
+			}`,
+			wantErr: true,
+			errMsg:  "grant must have at least one source",
+		},
+		{
+			name: "grant-empty-dst",
+			json: `{
+				"tagOwners": {
+					"tag:vpc": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:vpc"],
+						"dst": [],
+						"app": {"tailscale.com/cap/relay": []}
+					}
+				]
+			}`,
+			wantErr: true,
+			errMsg:  "grant must have at least one destination",
+		},
+		{
+			name: "grant-no-app-or-ip",
+			json: `{
+				"tagOwners": {
+					"tag:vpc": ["admin@"],
+					"tag:relays": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:vpc"],
+						"dst": ["tag:relays"]
+					}
+				]
+			}`,
+			wantErr: true,
+			errMsg:  "grant must have at least one of 'app' or 'ip'",
+		},
+		{
+			name: "grant-invalid-ip-format",
+			json: `{
+				"tagOwners": {
+					"tag:vpc": ["admin@"],
+					"tag:relays": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:vpc"],
+						"dst": ["tag:relays"],
+						"ip": ["invalidformat"]
+					}
+				]
+			}`,
+			wantErr: true,
+			errMsg:  "invalid grant ip entry",
+		},
+		{
+			name: "grant-undefined-tag-src",
+			json: `{
+				"tagOwners": {
+					"tag:relays": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:undefined"],
+						"dst": ["tag:relays"],
+						"app": {"tailscale.com/cap/relay": []}
+					}
+				]
+			}`,
+			wantErr: true,
+			errMsg:  "tag not defined in policy",
+		},
+		{
+			name: "grant-undefined-tag-dst",
+			json: `{
+				"tagOwners": {
+					"tag:vpc": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["tag:vpc"],
+						"dst": ["tag:undefined"],
+						"app": {"tailscale.com/cap/relay": []}
+					}
+				]
+			}`,
+			wantErr: true,
+			errMsg:  "tag not defined in policy",
+		},
+		{
+			name: "grant-with-autogroup-member",
+			json: `{
+				"tagOwners": {
+					"tag:relays": ["admin@"]
+				},
+				"grants": [
+					{
+						"src": ["autogroup:member"],
+						"dst": ["tag:relays"],
+						"app": {"tailscale.com/cap/relay": []}
+					}
+				]
+			}`,
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := unmarshalPolicy([]byte(tt.json))
+			if tt.wantErr {
+				require.Error(t, err)
+				if tt.errMsg != "" {
+					assert.Contains(t, err.Error(), tt.errMsg)
+				}
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestGrantAppUnmarshalJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		json    string
+		want    GrantApp
+		wantErr bool
+	}{
+		{
+			name: "empty-capabilities",
+			json: `{"tailscale.com/cap/relay": []}`,
+			want: GrantApp{
+				"tailscale.com/cap/relay": {},
+			},
+		},
+		{
+			name: "capability-with-values",
+			json: `{"tailscale.com/cap/relay": [{"region": "us-east"}]}`,
+			want: GrantApp{
+				"tailscale.com/cap/relay": {tailcfg.RawMessage(`{"region": "us-east"}`)},
+			},
+		},
+		{
+			name: "multiple-capabilities",
+			json: `{
+				"tailscale.com/cap/relay": [],
+				"tailscale.com/cap/ingress": [{"port": 443}]
+			}`,
+			want: GrantApp{
+				"tailscale.com/cap/relay":   {},
+				"tailscale.com/cap/ingress": {tailcfg.RawMessage(`{"port": 443}`)},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ga GrantApp
+			err := ga.UnmarshalJSON([]byte(tt.json))
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				// Compare keys
+				require.Equal(t, len(tt.want), len(ga))
+				for k, wantVals := range tt.want {
+					gotVals, ok := ga[k]
+					require.True(t, ok, "missing key %q", k)
+					require.Equal(t, len(wantVals), len(gotVals))
+					for i := range wantVals {
+						wantStr := strings.TrimSpace(string(wantVals[i]))
+						gotStr := strings.TrimSpace(string(gotVals[i]))
+						assert.JSONEq(t, wantStr, gotStr)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestResolvePolicy(t *testing.T) {
 	users := map[string]types.User{
 		"testuser":   {Model: gorm.Model{ID: 1}, Name: "testuser"},

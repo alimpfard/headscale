@@ -261,6 +261,7 @@ func (pm *PolicyManager) SetPolicy(polB []byte) (bool, error) {
 		Int("hosts.count", len(pol.Hosts)).
 		Int("tagOwners.count", len(pol.TagOwners)).
 		Int("autoApprovers.routes.count", len(pol.AutoApprovers.Routes)).
+		Int("grants.count", len(pol.Grants)).
 		Msg("Policy parsed successfully")
 
 	pm.pol = pol

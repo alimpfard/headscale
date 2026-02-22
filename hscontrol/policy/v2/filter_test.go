@@ -2088,3 +2088,347 @@ func TestMergeFilterRules(t *testing.T) {
 		})
 	}
 }
+
+func TestParseGrantIPEntry(t *testing.T) {
+	tests := []struct {
+		name      string
+		entry     string
+		wantProto Protocol
+		wantPorts []tailcfg.PortRange
+		wantErr   bool
+	}{
+		{
+			name:      "tcp-single-port",
+			entry:     "tcp:80",
+			wantProto: ProtocolNameTCP,
+			wantPorts: []tailcfg.PortRange{{First: 80, Last: 80}},
+		},
+		{
+			name:      "udp-single-port",
+			entry:     "udp:53",
+			wantProto: ProtocolNameUDP,
+			wantPorts: []tailcfg.PortRange{{First: 53, Last: 53}},
+		},
+		{
+			name:      "tcp-port-range",
+			entry:     "tcp:80-443",
+			wantProto: ProtocolNameTCP,
+			wantPorts: []tailcfg.PortRange{{First: 80, Last: 443}},
+		},
+		{
+			name:      "tcp-wildcard-port",
+			entry:     "tcp:*",
+			wantProto: ProtocolNameTCP,
+			wantPorts: []tailcfg.PortRange{tailcfg.PortRangeAny},
+		},
+		{
+			name:    "missing-colon",
+			entry:   "tcp80",
+			wantErr: true,
+		},
+		{
+			name:    "empty-proto",
+			entry:   ":80",
+			wantErr: true,
+		},
+		{
+			name:    "empty-port",
+			entry:   "tcp:",
+			wantErr: true,
+		},
+		{
+			name:    "invalid-protocol",
+			entry:   "xyz:80",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proto, ports, err := parseGrantIPEntry(tt.entry)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantProto, proto)
+				assert.Equal(t, tt.wantPorts, ports)
+			}
+		})
+	}
+}
+
+func TestCompileGrantRules(t *testing.T) {
+	users := types.Users{
+		{Model: gorm.Model{ID: 1}, Name: "admin"},
+	}
+
+	nodes := types.Nodes{
+		{
+			User: &users[0],
+			IPv4: ap("100.64.0.1"),
+			Tags: []string{"tag:vpc"},
+		},
+		{
+			User: &users[0],
+			IPv4: ap("100.64.0.2"),
+			Tags: []string{"tag:relays"},
+		},
+		{
+			User: &users[0],
+			IPv4: ap("100.64.0.3"),
+			Tags: []string{"tag:servers"},
+		},
+	}
+
+	t.Run("relay-grant-produces-capgrant-rule", func(t *testing.T) {
+		pol := &Policy{
+			TagOwners: TagOwners{
+				"tag:vpc":    Owners{up("admin@")},
+				"tag:relays": Owners{up("admin@")},
+			},
+			Grants: []Grant{
+				{
+					Src: Aliases{tp("tag:vpc")},
+					Dst: Aliases{tp("tag:relays")},
+					App: GrantApp{
+						tailcfg.PeerCapabilityRelay: nil,
+					},
+				},
+			},
+		}
+
+		err := pol.validate()
+		require.NoError(t, err)
+
+		rules, err := pol.compileGrantRules(users, nodes.ViewSlice())
+		require.NoError(t, err)
+
+		// Should produce 2 rules: forward relay + reverse relay-target
+		require.Len(t, rules, 2)
+
+		// First rule: src=vpc -> dst=relays with relay capability
+		forwardRule := rules[0]
+		assert.Contains(t, forwardRule.SrcIPs, "100.64.0.1/32")
+		require.Len(t, forwardRule.CapGrant, 1)
+		assert.NotNil(t, forwardRule.CapGrant[0].CapMap)
+		_, hasRelay := forwardRule.CapGrant[0].CapMap[tailcfg.PeerCapabilityRelay]
+		assert.True(t, hasRelay)
+
+		// Second rule: reverse - src=relays -> dst=vpc with relay-target
+		reverseRule := rules[1]
+		assert.Contains(t, reverseRule.SrcIPs, "100.64.0.2/32")
+		require.Len(t, reverseRule.CapGrant, 1)
+		_, hasRelayTarget := reverseRule.CapGrant[0].CapMap[tailcfg.PeerCapabilityRelayTarget]
+		assert.True(t, hasRelayTarget)
+	})
+
+	t.Run("grant-with-ip-produces-dstports-rule", func(t *testing.T) {
+		pol := &Policy{
+			TagOwners: TagOwners{
+				"tag:vpc":     Owners{up("admin@")},
+				"tag:servers": Owners{up("admin@")},
+			},
+			Grants: []Grant{
+				{
+					Src: Aliases{tp("tag:vpc")},
+					Dst: Aliases{tp("tag:servers")},
+					IP:  []string{"tcp:80", "tcp:443"},
+				},
+			},
+		}
+
+		err := pol.validate()
+		require.NoError(t, err)
+
+		rules, err := pol.compileGrantRules(users, nodes.ViewSlice())
+		require.NoError(t, err)
+
+		// Should produce 2 rules (one per ip entry)
+		require.Len(t, rules, 2)
+
+		for _, rule := range rules {
+			assert.Contains(t, rule.SrcIPs, "100.64.0.1/32")
+			assert.Empty(t, rule.CapGrant)
+			assert.NotEmpty(t, rule.DstPorts)
+		}
+	})
+
+	t.Run("grant-with-both-app-and-ip", func(t *testing.T) {
+		pol := &Policy{
+			TagOwners: TagOwners{
+				"tag:vpc":     Owners{up("admin@")},
+				"tag:servers": Owners{up("admin@")},
+			},
+			Grants: []Grant{
+				{
+					Src: Aliases{tp("tag:vpc")},
+					Dst: Aliases{tp("tag:servers")},
+					App: GrantApp{
+						tailcfg.PeerCapabilityRelay: nil,
+					},
+					IP: []string{"tcp:443"},
+				},
+			},
+		}
+
+		err := pol.validate()
+		require.NoError(t, err)
+
+		rules, err := pol.compileGrantRules(users, nodes.ViewSlice())
+		require.NoError(t, err)
+
+		// Should produce:
+		// 1. CapGrant rule for relay
+		// 2. Reverse CapGrant rule for relay-target
+		// 3. DstPorts rule for tcp:443
+		require.Len(t, rules, 3)
+
+		capGrantCount := 0
+		dstPortCount := 0
+		for _, rule := range rules {
+			if len(rule.CapGrant) > 0 {
+				capGrantCount++
+			}
+			if len(rule.DstPorts) > 0 {
+				dstPortCount++
+			}
+		}
+		assert.Equal(t, 2, capGrantCount)
+		assert.Equal(t, 1, dstPortCount)
+	})
+
+	t.Run("non-relay-app-no-reverse-rule", func(t *testing.T) {
+		pol := &Policy{
+			TagOwners: TagOwners{
+				"tag:vpc":     Owners{up("admin@")},
+				"tag:servers": Owners{up("admin@")},
+			},
+			Grants: []Grant{
+				{
+					Src: Aliases{tp("tag:vpc")},
+					Dst: Aliases{tp("tag:servers")},
+					App: GrantApp{
+						"tailscale.com/cap/ingress": nil,
+					},
+				},
+			},
+		}
+
+		err := pol.validate()
+		require.NoError(t, err)
+
+		rules, err := pol.compileGrantRules(users, nodes.ViewSlice())
+		require.NoError(t, err)
+
+		// Only 1 rule - no reverse since it's not a relay capability
+		require.Len(t, rules, 1)
+		assert.NotEmpty(t, rules[0].CapGrant)
+	})
+}
+
+func TestMergeFilterRulesPreservesCapGrant(t *testing.T) {
+	rules := []tailcfg.FilterRule{
+		{
+			SrcIPs:   []string{"100.64.0.1/32"},
+			DstPorts: []tailcfg.NetPortRange{{IP: "100.64.0.2/32", Ports: tailcfg.PortRange{First: 80, Last: 80}}},
+		},
+		{
+			SrcIPs: []string{"100.64.0.1/32"},
+			CapGrant: []tailcfg.CapGrant{
+				{
+					Dsts:   []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+					CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityRelay: nil},
+				},
+			},
+		},
+		{
+			SrcIPs:   []string{"100.64.0.1/32"},
+			DstPorts: []tailcfg.NetPortRange{{IP: "100.64.0.3/32", Ports: tailcfg.PortRange{First: 443, Last: 443}}},
+		},
+	}
+
+	merged := mergeFilterRules(rules)
+
+	// The DstPorts rules should be merged into one (same SrcIPs/IPProto)
+	// The CapGrant rule should be kept separate
+	dstPortRules := 0
+	capGrantRules := 0
+
+	for _, rule := range merged {
+		if len(rule.DstPorts) > 0 {
+			dstPortRules++
+		}
+		if len(rule.CapGrant) > 0 {
+			capGrantRules++
+		}
+	}
+
+	assert.Equal(t, 1, dstPortRules, "DstPorts rules should be merged")
+	assert.Equal(t, 1, capGrantRules, "CapGrant rules should not be merged")
+}
+
+func TestCompileFilterRulesWithGrants(t *testing.T) {
+	users := types.Users{
+		{Model: gorm.Model{ID: 1}, Name: "admin"},
+	}
+
+	nodes := types.Nodes{
+		{
+			User: &users[0],
+			IPv4: ap("100.64.0.1"),
+			Tags: []string{"tag:vpc"},
+		},
+		{
+			User: &users[0],
+			IPv4: ap("100.64.0.2"),
+			Tags: []string{"tag:relays"},
+		},
+	}
+
+	pol := &Policy{
+		TagOwners: TagOwners{
+			"tag:vpc":    Owners{up("admin@")},
+			"tag:relays": Owners{up("admin@")},
+		},
+		ACLs: []ACL{
+			{
+				Action:  "accept",
+				Sources: Aliases{tp("tag:vpc")},
+				Destinations: []AliasWithPorts{
+					aliasWithPorts(tp("tag:relays"), tailcfg.PortRange{First: 22, Last: 22}),
+				},
+			},
+		},
+		Grants: []Grant{
+			{
+				Src: Aliases{tp("tag:vpc")},
+				Dst: Aliases{tp("tag:relays")},
+				App: GrantApp{
+					tailcfg.PeerCapabilityRelay: nil,
+				},
+			},
+		},
+	}
+
+	err := pol.validate()
+	require.NoError(t, err)
+
+	rules, err := pol.compileFilterRules(users, nodes.ViewSlice())
+	require.NoError(t, err)
+
+	// Should have ACL rules + grant rules (relay + reverse relay-target)
+	hasCapGrant := false
+	hasDstPorts := false
+
+	for _, rule := range rules {
+		if len(rule.CapGrant) > 0 {
+			hasCapGrant = true
+		}
+		if len(rule.DstPorts) > 0 {
+			hasDstPorts = true
+		}
+	}
+
+	assert.True(t, hasDstPorts, "should have DstPorts rules from ACLs")
+	assert.True(t, hasCapGrant, "should have CapGrant rules from grants")
+}

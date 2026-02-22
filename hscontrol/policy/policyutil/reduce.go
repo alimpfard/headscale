@@ -1,6 +1,8 @@
 package policyutil
 
 import (
+	"net/netip"
+
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"tailscale.com/tailcfg"
@@ -16,6 +18,34 @@ func ReduceFilterRules(node types.NodeView, rules []tailcfg.FilterRule) []tailcf
 	ret := []tailcfg.FilterRule{}
 
 	for _, rule := range rules {
+		// Handle CapGrant rules; they use Dsts prefixes instead of DstPorts.
+		// CapGrant and DstPorts are mutually exclusive per FilterRule.
+		if len(rule.CapGrant) > 0 {
+			// CapGrant rules are relevant to a node if either:
+			// - the node matches SrcIPs (the node is a grantee that needs to know about granted capabilities, e.g. a client discovering relay servers)
+			// - the node matches CapGrant Dsts (the node is a grant target, e.g. a relay server knowing it's authorized to relay).
+			if nodeMatchesSrcIPs(node, rule.SrcIPs) {
+				ret = append(ret, rule)
+			} else {
+				var relevantGrants []tailcfg.CapGrant
+
+				for _, cg := range rule.CapGrant {
+					if capGrantIsRelevant(node, cg.Dsts) {
+						relevantGrants = append(relevantGrants, cg)
+					}
+				}
+
+				if len(relevantGrants) > 0 {
+					ret = append(ret, tailcfg.FilterRule{
+						SrcIPs:   rule.SrcIPs,
+						CapGrant: relevantGrants,
+					})
+				}
+			}
+
+			continue
+		}
+
 		// record if the rule is actually relevant for the given node.
 		var dests []tailcfg.NetPortRange
 
@@ -69,4 +99,53 @@ func ReduceFilterRules(node types.NodeView, rules []tailcfg.FilterRule) []tailcf
 	}
 
 	return ret
+}
+
+func nodeMatchesSrcIPs(node types.NodeView, srcIPs []string) bool {
+	for _, srcIP := range srcIPs {
+		expanded, err := util.ParseIPSet(srcIP, nil)
+		if err != nil {
+			continue
+		}
+
+		if node.InIPSet(expanded) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func capGrantIsRelevant(node types.NodeView, dsts []netip.Prefix) bool {
+	for _, prefix := range dsts {
+		expanded, err := util.ParseIPSet(prefix.String(), nil)
+		if err != nil {
+			continue
+		}
+
+		if node.InIPSet(expanded) {
+			return true
+		}
+
+		if node.Hostinfo().Valid() {
+			routableIPs := node.Hostinfo().RoutableIPs()
+			if routableIPs.Len() > 0 {
+				for _, routableIP := range routableIPs.All() {
+					if expanded.OverlapsPrefix(routableIP) {
+						return true
+					}
+				}
+			}
+		}
+
+		subnetRoutes := node.SubnetRoutes()
+
+		for _, subnetRoute := range subnetRoutes {
+			if expanded.OverlapsPrefix(subnetRoute) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
